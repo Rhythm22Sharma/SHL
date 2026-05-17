@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: shl-recommender
+    runtime: python
+    plan: free
+    buildCommand: "pip install -r requirements.txt && python scripts/build_catalog.py && python scripts/build_index.py"
+    startCommand: "uvicorn main:app --host 0.0.0.0 --port $PORT"
+    healthCheckPath: /health
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: llama-3.3-70b-versatile
+      - key: GROQ_TEMPERATURE
+        value: "0.0"
+      - key: GROQ_MAX_TOKENS
+        value: "1024"
+      - key: HF_EMBED_MODEL
+        value: sentence-transformers/all-MiniLM-L6-v2
+      - key: FAISS_TOP_K
+        value: "20"
+      - key: BM25_TOP_K
+        value: "20"

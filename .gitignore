@@ -1,0 +1,37 @@
+# ── Environment & secrets ─────────────────────────────────────────────────────
+.env
+*.env
+!.env.example
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.pyc
+.Python
+
+# ── Virtual environment ───────────────────────────────────────────────────────
+venv/
+.venv/
+env/
+ENV/
+
+# ── FAISS index (built at deploy time by build command) ───────────────────────
+index/
+
+# ── Pytest cache ──────────────────────────────────────────────────────────────
+.pytest_cache/
+.cache/
+
+# ── VS Code ───────────────────────────────────────────────────────────────────
+.vscode/
+
+# ── OS files ──────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ── Misc debug / scratch files ────────────────────────────────────────────────
+debug.json
+curl
+{data,scripts,app

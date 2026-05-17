@@ -1,0 +1,24 @@
+# ─── Core API ────────────────────────────────────────────────────────────────
+fastapi==0.115.14
+uvicorn==0.34.3
+pydantic==2.10.6
+python-dotenv==1.1.0
+
+# ─── LLM — Groq free tier (direct SDK, no langchain wrapper needed) ──────────
+groq==0.37.1
+
+# ─── LangGraph (standalone — does NOT need langchain-core) ───────────────────
+langgraph==1.2.0
+
+# ─── Embeddings — HuggingFace sentence-transformers (free, local inference) ──
+sentence-transformers==3.4.1
+
+# ─── Vector Store — FAISS CPU (open-source, no server, Render-friendly) ──────
+faiss-cpu==1.13.0
+
+# ─── Hybrid Search — BM25 (best sparse retriever; beats TF-IDF on recall) ────
+rank-bm25==0.2.2
+
+# ─── Utilities ────────────────────────────────────────────────────────────────
+numpy==1.26.4
+httpx==0.27.2
