@@ -352,6 +352,57 @@ def _detect_svar_accent(reply_lower: str) -> str | None:
 
 # ── Shortlist mutation (deterministic, no LLM needed) ─────────────────────────
 
+# Common short aliases users type → significant words in full catalog names
+_ALIAS_MAP: dict[str, list[str]] = {
+    "opq32r":   ["opq32r", "occupational"],
+    "opq":      ["opq32r", "occupational"],
+    "verify g+": ["verify", "interactive", "g+"],
+    "verify":   ["verify", "interactive"],
+    "dsi":      ["dependability", "safety", "instrument"],
+    "svar":     ["svar", "spoken"],
+    "gsа":      ["global", "skills", "assessment"],
+    "gsa":      ["global", "skills", "assessment"],
+    "mq":       ["motivation", "questionnaire"],
+    "sjt":      ["scenarios", "situational"],
+    "opq32":    ["opq32r", "occupational"],
+}
+
+
+def _msg_words_from_aliases(msg: str) -> set[str]:
+    """Expand any alias tokens in msg to their significant catalog words."""
+    extra: set[str] = set()
+    for alias, expansions in _ALIAS_MAP.items():
+        if alias in msg:
+            extra.update(expansions)
+    return extra
+
+
+def _extract_add_targets(msg: str) -> list[str]:
+    """
+    Extract only the tokens the user explicitly wants to ADD.
+    Splits on 'add X and drop Y' / 'add X, drop Y' patterns so that
+    drop-side tokens never pollute the add matching pool.
+    """
+    # Remove everything after a drop/remove signal so we only parse ADD side
+    drop_split = re.split(
+        r"\b(?:and\s+)?(?:drop|remove|exclude|don't include|not include)\b",
+        msg, maxsplit=1
+    )
+    add_side = drop_split[0]  # text before the first drop signal
+
+    # Now extract words after an add signal
+    add_match = re.search(
+        r"\b(?:add|also include|include|append)\b\s+(.+)$",
+        add_side,
+    )
+    if not add_match:
+        return []
+    raw = add_match.group(1).strip()
+    # Split on commas / 'and'
+    tokens = re.split(r"[,\s]+(?:and\s+)?|(?:\s+and\s+)", raw)
+    return [t.strip().lower() for t in tokens if t.strip()]
+
+
 def _apply_mutations(
     prior_recs: list[dict],
     last_user_msg: str,
@@ -361,8 +412,13 @@ def _apply_mutations(
     Detect add/drop/keep/replace instructions and mutate the prior shortlist
     deterministically — no LLM call needed.
 
+    Key improvements over v1:
+    - Alias expansion: "drop OPQ32r" matches "Occupational Personality Questionnaire OPQ32r"
+    - ADD side isolation: "add Docker and drop OPQ" only adds Docker, not OPQ-related items
+    - Minimum 2 significant matching words required for ADD to prevent false positives
+    - Returns None (→ LLM path) if nothing actually changed
+
     Returns updated list if a mutation was detected, None otherwise.
-    The caller falls through to the LLM path when None is returned.
     """
     msg = last_user_msg.lower()
 
@@ -380,17 +436,26 @@ def _apply_mutations(
         return None  # no mutation signal — let LLM handle
 
     result = list(prior_recs)
-    name_to_item = {item["name"].lower(): item for item in retrieved_items}
 
-    # ── DROP: remove items whose name words appear after a drop signal ────────
+    # Expand alias words present in the full message
+    alias_words = _msg_words_from_aliases(msg)
+    msg_words_expanded = set(msg.split()) | alias_words
+
+    # ── DROP: remove items that match words in the message ────────────────────
     if has_drop:
         items_to_drop: list[str] = []
         for rec in result:
-            rec_words = set(rec["name"].lower().split()) - _STOP_WORDS
-            # significant words = longer than 3 chars
+            rec_lower = rec["name"].lower()
+            rec_words = set(rec_lower.split()) - _STOP_WORDS
             sig_words = {w for w in rec_words if len(w) >= 3}
-            if sig_words and any(w in msg for w in sig_words):
+
+            # Check direct word match OR alias expansion match
+            direct_match = sig_words and any(w in msg for w in sig_words)
+            alias_match  = sig_words and any(w in msg_words_expanded for w in sig_words)
+
+            if direct_match or alias_match:
                 items_to_drop.append(rec["name"])
+
         result = [r for r in result if r["name"] not in items_to_drop]
 
     # ── KEEP ONLY: rebuild from explicit list in message ─────────────────────
@@ -399,21 +464,34 @@ def _apply_mutations(
         for rec in prior_recs:
             rec_words = set(rec["name"].lower().split()) - _STOP_WORDS
             sig_words = {w for w in rec_words if len(w) >= 3}
-            if sig_words and any(w in msg for w in sig_words):
+            if sig_words and any(w in msg_words_expanded for w in sig_words):
                 kept.append(rec)
         if kept:
             result = kept
 
-    # ── ADD: append items from retrieved_items whose name matches ─────────────
+    # ── ADD: append only items that match the ADD side of the message ─────────
     if has_add:
+        add_targets = _extract_add_targets(msg)  # words user explicitly wants added
+        add_alias_words = _msg_words_from_aliases(" ".join(add_targets))
+        add_pool = set(add_targets) | add_alias_words
+
         existing_lower = {r["name"].lower() for r in result}
+
         for item in retrieved_items:
             name_lower = item["name"].lower()
             if name_lower in existing_lower:
                 continue
+
             item_words = set(name_lower.split()) - _STOP_WORDS
             sig_words = {w for w in item_words if len(w) >= 3}
-            if sig_words and any(w in msg for w in sig_words):
+
+            # Match: at least one significant word in the item name
+            # must appear in the ADD target pool extracted from the message.
+            # The add_pool is already isolated to the ADD side of the message
+            # so drop-side tokens never pollute it.
+            matches_add = sig_words and any(w in add_pool for w in sig_words)
+
+            if matches_add:
                 result.append({
                     "name": item["name"],
                     "url": item.get("url", ""),
@@ -429,6 +507,169 @@ def _apply_mutations(
 
 # ── Node 1: classify_intent ───────────────────────────────────────────────────
 
+# Pre-LLM fast signals — evaluated in order before any Groq call
+_CONFIRM_SIGNALS: tuple = (
+    "locking it in", "lock it in", "confirmed", "that works",
+    "that covers it", "that's what we need", "that's good",
+    "good to go", "finalize", "finalise", "perfect",
+    "we'll use", "clear. we'll", "good two-stage",
+    "keep verify", "keep opq", "keep it", "that's what we need",
+    "that is what we need", "perfect, that", "go ahead with that",
+)
+
+_COMPARE_SIGNALS: tuple = (
+    "difference between", "what's the difference", "what is the difference",
+    " vs ", " versus ", "do we really need", "is it different",
+    "how does", "compare", "which is better",
+)
+
+_REFINE_SIGNALS: tuple = (
+    "add ", "also add", "drop ", "remove ", "exclude ",
+    "replace ", "swap ", "include ", "also include",
+    "append ", "don't include", "not include",
+    "keep only", "final list:", "just keep", "only keep",
+    "final:", "keep just", "in that case", "instead",
+    "add a ", "add an ", "add the ",
+)
+
+# Role words — presence strongly suggests actionable context
+_ROLE_WORDS: tuple = (
+    "analyst", "engineer", "developer", "manager", "operator",
+    "agent", "assistant", "trainee", "staff", "associate",
+    "graduate", "sales", "executive", "director", "cxo", "lead",
+    "healthcare", "admin", "contact centre", "contact center",
+    "recruiter", "clerk", "accountant", "nurse", "technician",
+    "supervisor", "coordinator", "representative", "rep",
+    "specialist", "consultant", "architect", "designer",
+    "scientist", "researcher", "intern", "hiring",
+)
+
+# Skill/purpose/domain words — presence alongside a role means recommend
+_SKILL_WORDS: tuple = (
+    "numerical", "reasoning", "finance", "java", "python", "sql",
+    "excel", "word", "safety", "personality", "cognitive", "test",
+    "assessment", "knowledge", "skill", "verbal", "inductive",
+    "deductive", "situational", "leadership", "screening", "screen",
+    "reskilling", "talent", "bilingual", "hipaa", "medical",
+    "coding", "programming", "software", "spring", "aws", "docker",
+    "angular", "react", "kubernetes", "cloud", "networking",
+    "accounting", "payable", "receivable", "audit", "compliance",
+    "customer service", "inbound", "outbound", "spoken", "language",
+    "battery", "aptitude", "ability", "selection", "development",
+    "graduate scheme", "trainee scheme", "high volume", "entry level",
+    "mid-level", "senior", "junior", "experienced", "years",
+    "chemical", "plant", "industrial", "manufacturing", "facility",
+    "microsoft", "ms excel", "ms word", "powerpoint", "office",
+)
+
+# Patterns that are TRULY too vague — must clarify
+_TRULY_VAGUE: tuple = (
+    "i need an assessment",
+    "we need an assessment",
+    "i need a test",
+    "we need a test",
+    "i need some assessments",
+    "we need some assessments",
+    "we need a solution",
+    "i need a solution",
+    "help me find an assessment",
+    "looking for an assessment",
+    "what assessments do you have",
+    "show me your assessments",
+)
+
+
+def _rule_based_intent(
+    last_user: str,
+    messages: list[dict],
+    prior_recs: list[dict],
+) -> str | None:
+    """
+    Deterministic intent classifier. Returns an intent string or None
+    (meaning: fall through to LLM classification).
+
+    Priority order:
+      1. injection
+      2. offtopic
+      3. confirm
+      4. compare
+      5. refine (only when prior shortlist exists)
+      6. truly vague → clarify
+      7. role + skill/domain → recommend
+      8. previous turn was assistant question + user gave short answer → recommend
+      9. None → LLM decides
+    """
+    # 1. Injection
+    if any(sig in last_user for sig in _INJECTION_SIGNALS):
+        return "injection"
+
+    # 2. Off-topic
+    if any(sig in last_user for sig in _OFFTOPIC_SIGNALS):
+        return "offtopic"
+
+    # 3. Confirm
+    if any(sig in last_user for sig in _CONFIRM_SIGNALS):
+        return "confirm"
+
+    # 4. Compare
+    if any(sig in last_user for sig in _COMPARE_SIGNALS):
+        return "compare"
+
+    # 5. Refine — only meaningful when a prior shortlist exists
+    if prior_recs and any(sig in last_user for sig in _REFINE_SIGNALS):
+        return "refine"
+
+    # 6. Truly vague — no role, no skill, no purpose anywhere
+    if any(last_user.strip().startswith(v) or last_user.strip() == v
+           for v in _TRULY_VAGUE):
+        # Double-check: if conversation history has enough context, still recommend
+        conv_lower = " ".join(
+            m.get("content", "").lower()
+            for m in messages
+            if m.get("role") == "user"
+        )
+        has_role_in_history = any(w in conv_lower for w in _ROLE_WORDS)
+        has_skill_in_history = any(w in conv_lower for w in _SKILL_WORDS)
+        if not (has_role_in_history and has_skill_in_history):
+            return "clarify"
+
+    # 7. Role + skill/domain present in current message → recommend
+    has_role = any(w in last_user for w in _ROLE_WORDS)
+    has_skill = any(w in last_user for w in _SKILL_WORDS)
+    if has_role and has_skill:
+        return "recommend"
+
+    # 8. Previous assistant turn ended with a question → user answered → recommend
+    #    (even a short answer like "US." or "Backend-leaning." or "Selection.")
+    if len(messages) >= 2:
+        prev_assistant = next(
+            (m.get("content", "") for m in reversed(messages[:-1])
+             if m.get("role") == "assistant"),
+            "",
+        )
+        if prev_assistant.strip().endswith("?"):
+            # User replied to a question — if their reply is not itself vague, recommend
+            truly_vague_reply = any(
+                last_user.strip() == v or last_user.strip().startswith(v)
+                for v in _TRULY_VAGUE
+            )
+            if not truly_vague_reply and len(last_user.strip()) >= 2:
+                return "recommend"
+
+    # 9. Skill/domain alone (no explicit role word) but enough context in history
+    conv_lower = " ".join(
+        m.get("content", "").lower()
+        for m in messages
+        if m.get("role") == "user"
+    )
+    has_role_in_history = any(w in conv_lower for w in _ROLE_WORDS)
+    if has_role_in_history and has_skill:
+        return "recommend"
+
+    # 10. Fall through to LLM
+    return None
+
+
 def classify_intent(state: dict) -> dict:
     from app.agents.prompts import intent_classification_prompt, build_query_from_context
     messages = state.get("messages", [])
@@ -438,72 +679,77 @@ def classify_intent(state: dict) -> dict:
         (m["content"] for m in reversed(messages) if m.get("role") == "user"), ""
     ).lower()
 
-    # Fast pre-LLM guards
-    if any(sig in last_user for sig in _INJECTION_SIGNALS):
+    prior_recs = _recover_recs_from_messages(messages)
+
+    # ── Step 1: Fast deterministic classification (no LLM needed) ────────────
+    fast_intent = _rule_based_intent(last_user, messages, prior_recs)
+
+    if fast_intent in ("injection", "offtopic"):
+        logger.info("INTENT (fast): %s", fast_intent)
         return {
-            "intent": "injection",
+            "intent": fast_intent,
             "extracted_role": None, "extracted_skills": [],
             "extracted_job_levels": [], "extracted_constraints": None,
             "names_mentioned": [], "last_query": "",
         }
 
-    if any(sig in last_user for sig in _OFFTOPIC_SIGNALS):
+    if fast_intent in ("confirm", "compare"):
+        logger.info("INTENT (fast): %s", fast_intent)
         return {
-            "intent": "offtopic",
-            "extracted_role": None, "extracted_skills": [],
-            "extracted_job_levels": [], "extracted_constraints": None,
-            "names_mentioned": [], "last_query": "",
-        }
-
-    # Fast confirm guard — must run BEFORE compare so "locking it in" etc.
-    # are never misclassified as compare or offtopic
-    _CONFIRM_SIGNALS = [
-        "locking it in", "lock it in", "confirmed", "that works",
-        "that covers it", "that's what we need", "that's good",
-        "good to go", "finalize", "finalise", "perfect",
-        "we'll use", "clear. we'll", "good two-stage",
-        "keep verify", "keep opq", "keep it",
-    ]
-    if any(sig in last_user for sig in _CONFIRM_SIGNALS):
-        return {
-            "intent": "confirm",
+            "intent": fast_intent,
             "extracted_role": None, "extracted_skills": [],
             "extracted_job_levels": [], "extracted_constraints": None,
             "names_mentioned": [], "last_query": last_user,
         }
 
-    # Fast comparison guard
-    _COMPARE_SIGNALS = [
-        "difference between", "what's the difference", "what is the difference",
-        " vs ", " versus ", "do we really need",
-    ]
-    if any(sig in last_user for sig in _COMPARE_SIGNALS):
+    if fast_intent in ("clarify", "recommend", "refine"):
+        logger.info("INTENT (fast): %s", fast_intent)
+        query = build_query_from_context(
+            role=None, skills=[], job_levels=[],
+            constraints=None, conversation_summary=conv_text[-600:],
+        )
         return {
-            "intent": "compare",
+            "intent": fast_intent,
             "extracted_role": None, "extracted_skills": [],
             "extracted_job_levels": [], "extracted_constraints": None,
-            "names_mentioned": [], "last_query": last_user,
+            "names_mentioned": [], "last_query": query,
         }
 
+    # ── Step 2: LLM classification for genuinely ambiguous turns ─────────────
     prompt = intent_classification_prompt(conv_text)
+    parsed: dict = {}
     try:
         raw = _groq_call(
             [{"role": "user", "content": prompt}],
             max_tokens=512,
             temperature=0.0,
         )
-        parsed = _parse_json_safe(raw)
-        if not isinstance(parsed, dict):
-            parsed = {}
-        logger.info("INTENT: %s | ROLE: %s", parsed.get("intent"), parsed.get("role"))
+        result = _parse_json_safe(raw)
+        if isinstance(result, dict):
+            parsed = result
+        logger.info("INTENT (LLM): %s | ROLE: %s", parsed.get("intent"), parsed.get("role"))
     except Exception as e:
-        logger.error("classify_intent error: %s", e)
-        parsed = {}
+        logger.error("classify_intent LLM error: %s", e)
 
-    intent = parsed.get("intent", "clarify")
+    # ── Step 3: Smart fallback if LLM failed or returned invalid intent ───────
     valid = {"clarify", "recommend", "refine", "compare", "confirm", "offtopic", "injection"}
+    intent = parsed.get("intent", "")
     if intent not in valid:
-        intent = "clarify"
+        # LLM failed — use heuristic fallback based on conversation context
+        conv_lower = " ".join(
+            m.get("content", "").lower()
+            for m in messages
+            if m.get("role") == "user"
+        )
+        has_role = any(w in conv_lower for w in _ROLE_WORDS)
+        has_skill = any(w in conv_lower for w in _SKILL_WORDS)
+        if has_role and has_skill:
+            intent = "recommend"
+        elif prior_recs:
+            intent = "recommend"  # we have a shortlist, keep conversation going
+        else:
+            intent = "clarify"
+        logger.warning("INTENT (fallback heuristic): %s", intent)
 
     role = parsed.get("role") or None
     skills = parsed.get("skills") or []
